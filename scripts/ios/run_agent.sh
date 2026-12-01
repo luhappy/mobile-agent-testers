@@ -33,7 +33,15 @@ BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2
 if [ -n "$BID" ] && [ "$BID" != "$APP_ID" ]; then echo "Bundle id read from the app (differs from app_id)"; APP_ID=$BID; fi
 export APP_ID
 case "$APP_ID" in ""|*[!A-Za-z0-9._-]*) echo "::error::invalid bundle id from the app or app_id: refusing to launch it"; exit 1 ;; esac
-xcrun simctl launch "$UDID" "$APP_ID"; sleep 8
+xcrun simctl launch "$UDID" "$APP_ID" || exit 1
+sleep 8
+if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
+  [ -n "${DEVICE:-}" ] || exit 1
+  # app-ios.tgz is the decrypted package that provided the installed .app.
+  SHA=$(shasum -a 256 app-ios.tgz | cut -d' ' -f1) || exit 1
+  python3 -c 'import json,sys; json.dump({"actualDevice":sys.argv[1],"buildSha256":sys.argv[2]},sys.stdout)' \
+    "$DEVICE" "$SHA" > "$RUNNER_TEMP/gamibot-device.json" || exit 1
+fi
 # First capture stores the screen width in points for gesture.sh
 python3 scripts/ios/screen.py "$RUNNER_TEMP/warmup" 00 >/dev/null 2>&1 || true
 # Optional screen recording, kept in results/ (encrypted like the rest)
@@ -51,6 +59,9 @@ claude -p "Read $BRIEF and personas.json, then do the mission until the final re
   --allowedTools "Bash(bash scripts/ios/gesture.sh:*),Bash(python3 scripts/ios/screen.py:*),Bash(python3 scripts/ios/type.py:*),Bash(sleep:*),Bash(ls:*),Bash(mkdir:*),Read(AGENT_BRIEF.md),Read(briefs/**),Read(personas.json),Read(bug_report.md),Read(results/**),Write(./results/**),Edit(./results/**)" \
   > results/agent-output.json 2> results/agent-errors.txt
 CODE=$?
+if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
+  printf '%s\n' "$CODE" > "$RUNNER_TEMP/agent-exit-code.txt"
+fi
 python3 scripts/agent_status.py results/agent-output.json results/agent-errors.txt "$PERSONA" || true
 if [ -n "$REC" ]; then
   kill -INT "$REC" 2>/dev/null

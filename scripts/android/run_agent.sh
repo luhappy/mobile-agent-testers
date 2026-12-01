@@ -28,7 +28,17 @@ export APP_ID
 # named `x; id` would run `id` on the emulator, as root when `adb root` ran above.
 # scripts/device_state.py already refuses such a value; the same rule applies here.
 case "$APP_ID" in ""|*[!A-Za-z0-9._-]*) echo "::error::invalid app id from the APK or app_id: refusing to pass it to adb"; exit 1 ;; esac
-adb install -r -g app.apk || adb install -r app.apk
+adb install -r -g app.apk || adb install -r app.apk || exit 1
+if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
+  ANDROID_VERSION=$(adb shell getprop ro.build.version.release | tr -d '\r') || exit 1
+  ANDROID_API=$(adb shell getprop ro.build.version.sdk | tr -d '\r') || exit 1
+  ANDROID_ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r') || exit 1
+  [ -n "$ANDROID_VERSION" ] && [ -n "$ANDROID_API" ] && [ -n "$ANDROID_ABI" ] || exit 1
+  ACTUAL_DEVICE="Android $ANDROID_VERSION (API $ANDROID_API, $GAMIBOT_ANDROID_PROFILE, $ANDROID_ABI)"
+  SHA=$(sha256sum app.apk | cut -d' ' -f1) || exit 1
+  python3 -c 'import json,sys; json.dump({"actualDevice":sys.argv[1],"buildSha256":sys.argv[2]},sys.stdout)' \
+    "$ACTUAL_DEVICE" "$SHA" > "$RUNNER_TEMP/gamibot-device.json" || exit 1
+fi
 adb shell settings put system font_scale "${FONT_SCALE:-1.0}"
 [ "${THEME:-light}" = dark ] && adb shell cmd uimode night yes
 # High contrast text and color blindness filter. Animations are already off on every emulator (disable-animations in the workflow).
@@ -61,7 +71,7 @@ if [ -n "${NETWORK:-}" ]; then
   fi
 fi
 adb emu geo fix "${GEO#*,}" "${GEO%,*}" >/dev/null 2>&1   # longitude first
-adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || exit 1
 adb logcat -c; sleep 5
 # Replays only (replay_traces): the traces kept in that folder for this persona are replayed on this
 # phone, several times, with no agent and no model key (scripts/replay_set.py, docs/replay.md)
@@ -118,6 +128,9 @@ case "${MAP:-none}" in
         --model "${MODEL:-sonnet}" --max-turns 200 --output-format json --allowedTools "$ALLOWED" \
         > results/agent-output.json 2> results/agent-errors.txt
       CODE=$?
+      if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
+        printf '%s\n' "$CODE" > "$RUNNER_TEMP/agent-exit-code.txt"
+      fi
       python3 scripts/agent_status.py results/agent-output.json results/agent-errors.txt "$PERSONA" || true
       python3 scripts/ecr_trace.py "$AGENT_DIR" --persona "$PERSONA" --app-id "$APP_ID" --agent-output results/agent-output.json || true
     elif [ "$MAP" = robot+agent ]; then
@@ -133,6 +146,9 @@ case "${MAP:-none}" in
       --model "${MODEL:-sonnet}" --max-turns 400 --output-format json --allowedTools "$ALLOWED" \
       > results/agent-output.json 2> results/agent-errors.txt
     CODE=$?
+    if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
+      printf '%s\n' "$CODE" > "$RUNNER_TEMP/agent-exit-code.txt"
+    fi
     python3 scripts/agent_status.py results/agent-output.json results/agent-errors.txt "$PERSONA" || true
     python3 scripts/ecr_trace.py "results/$PERSONA" --persona "$PERSONA" --app-id "$APP_ID" --agent-output results/agent-output.json || true   # never fails the run
     # When traces are kept for this persona and app (traces/<app>/<persona>/): did the agent reach their last screen?
