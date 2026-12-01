@@ -4,6 +4,36 @@
 # installs the app and hands the emulator to Claude Code. The agent's output
 # goes to results/ (encrypted later), never to the public log.
 set -uo pipefail
+
+# Retain the callback credential only as a shell variable, outside child environments.
+unset live_token
+live_token="${GAMIBOT_LIVE_TOKEN:-}"
+unset GAMIBOT_LIVE_TOKEN
+live_pid=""
+stop_live_preview() {
+  if [ -n "$live_pid" ]; then
+    kill "$live_pid" 2>/dev/null || true
+    wait "$live_pid" 2>/dev/null || true
+    live_pid=""
+  fi
+}
+trap stop_live_preview EXIT
+
+start_live_preview() {
+  if [ -z "${GAMIBOT_REQUEST_ID:-}" ] || [ "${GAMIBOT_LIVE_RUN_ATTEMPT:-}" != 1 ] \
+    || [ -z "${GAMIBOT_LIVE_URL:-}" ] || [ -z "$live_token" ]; then
+    return
+  fi
+  (
+    # Keep runner tooling variables and exclude model credentials from the uploader.
+    export GAMIBOT_LIVE_TOKEN="$live_token"
+    export GAMIBOT_CORRELATION="$GAMIBOT_REQUEST_ID"
+    exec env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u LLM_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+      python3 scripts/live_frames.py android --parent-pid "$$" --ready-file results/agent-output.json
+  ) </dev/null >/dev/null 2>&1 &
+  live_pid=$!
+  unset live_token
+}
 adb wait-for-device
 mkdir -p "results/$PERSONA"
 # 1. Blocked hosts must not resolve to a real IP from inside the emulator
@@ -142,10 +172,12 @@ case "${MAP:-none}" in
     ECR_ACTION_LOG="$PWD/results/$PERSONA/actions.tsv"
     export ECR_ACTION_LOG
     : > "$ECR_ACTION_LOG"
+    start_live_preview
     PATH="$PWD/scripts/android/shim:$PATH" claude -p "Read $BRIEF and personas.json, then do the mission until the final report. PERSONA=$PERSONA PLATFORM=android APP_ID=$APP_ID. $SETTINGS Report anything that does not fit this screen (cut text, off-screen buttons, broken layout)." \
       --model "${MODEL:-sonnet}" --max-turns 400 --output-format json --allowedTools "$ALLOWED" \
       > results/agent-output.json 2> results/agent-errors.txt
     CODE=$?
+    stop_live_preview
     if [ -n "${GAMIBOT_REQUEST_ID:-}" ]; then
       printf '%s\n' "$CODE" > "$RUNNER_TEMP/agent-exit-code.txt"
     fi
