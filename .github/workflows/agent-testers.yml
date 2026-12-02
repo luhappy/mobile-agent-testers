@@ -4,10 +4,15 @@
 # results_public.pem before upload, because logs of a public repo are public.
 # Decrypt on your machine with: bash scripts/collect.sh <run id>
 name: Agent testers
+run-name: ${{ inputs.gamibot_request_id != '' && format('GamiBot {0}', inputs.gamibot_request_id) || 'Agent testers' }}
 
 on:
   workflow_dispatch:
     inputs:
+      gamibot_request_id:
+        description: GamiBot request ID used to recover a dispatch with an unknown response
+        type: string
+        default: ""
       android_personas:
         description: Android personas from personas.json (comma-separated, all = every Android persona, none = skip Android)
         default: "anna,malik"
@@ -81,12 +86,9 @@ on:
       replay_traces:
         description: "Experimental, Android: no agent. Replays the traces kept in this folder (<folder>/<persona>/*.trace.json) on each persona's phone, with no model (docs/replay.md)"
         default: ""
-      replay_times:
-        description: "With replay_traces: replays of each trace, the last one with the network of the tools closed"
-        type: number
-        default: 20
-      repair:
-        description: "With replay_traces, uses your model credit: when a trace does not replay as recorded, at most this many proposals of the agent for the step, each checked by ecr repair (docs/replay.md). Add ', public' to print the proposals (open-source apps only)"
+      live_enabled:
+        description: Enable GamiBot live screenshots when the runner callback is configured
+        type: string
         default: ""
 
 permissions:
@@ -102,6 +104,19 @@ jobs:
       ios: ${{ steps.m.outputs.ios }}
       web: ${{ steps.m.outputs.web }}
     steps:
+      - name: Check public Demo inputs
+        env:
+          APPROVED_DEMO: ${{ inputs.app_dir == 'demo-app' && inputs.app_id == 'com.example.tinytodo' && (inputs.framework == 'auto' || inputs.framework == 'expo') && inputs.source_repo == '' && inputs.ref == '' && inputs.android_build == '' && inputs.apk_path == '' && inputs.ios_build == '' && inputs.ios_app_path == '' && inputs.build_args == '' && inputs.llm_base_url == '' && inputs.web_personas == 'none' && inputs.web_url == '' && inputs.bug_report == '' && inputs.brief == 'AGENT_BRIEF.md' && inputs.replay_traces == '' && vars.REPLAY_REPAIR == '' && inputs.map == 'none' && !inputs.replay_path && !inputs.record_video }}
+          MODEL_READY: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          if [ "$APPROVED_DEMO" != true ]; then
+            echo '::error::This branch can run the public TinyTodo Demo only.'
+            exit 1
+          fi
+          if [ "$MODEL_READY" != true ]; then
+            echo '::error::Add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in repository Actions Secrets.'
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - name: Check setup
         run: |
@@ -244,6 +259,7 @@ jobs:
         with: { name: build-log-ios, path: results.enc/, retention-days: 7 }
 
   android:
+    name: android/${{ matrix.persona }}
     needs: [plan, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -325,8 +341,8 @@ jobs:
       - name: Emulator + agent
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ (inputs.replay_traces == '' || inputs.repair != '') && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          ANTHROPIC_API_KEY: ${{ (inputs.replay_traces == '' || inputs.repair != '') && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ (inputs.replay_traces == '' || vars.REPLAY_REPAIR != '') && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ (inputs.replay_traces == '' || vars.REPLAY_REPAIR != '') && secrets.ANTHROPIC_API_KEY || '' }}
           PERSONA: ${{ matrix.persona }}
           DEVICE: ${{ matrix.device }}
           FONT_SCALE: ${{ matrix.font_scale }}
@@ -340,19 +356,25 @@ jobs:
           BRIEF: ${{ inputs.bug_report != '' && inputs.brief == 'AGENT_BRIEF.md' && 'briefs/reproduce.md' || inputs.brief }}
           MODEL: ${{ inputs.model }}
           LLM_BASE_URL: ${{ inputs.llm_base_url }}
-          LLM_API_KEY: ${{ (inputs.replay_traces == '' || inputs.repair != '') && secrets.LLM_API_KEY || '' }}
+          LLM_API_KEY: ${{ (inputs.replay_traces == '' || vars.REPLAY_REPAIR != '') && secrets.LLM_API_KEY || '' }}
           BLOCK_HOSTS: ${{ inputs.block_hosts }}
           RECORD_VIDEO: ${{ inputs.record_video }}
           REPLAY_PATH: ${{ inputs.replay_path }}
           MAP: ${{ inputs.map }}
           REPLAY_TRACES: ${{ inputs.replay_traces }}
-          REPLAY_TIMES: ${{ inputs.replay_times }}
-          REPAIR: ${{ inputs.repair }}
+          REPLAY_TIMES: ${{ vars.REPLAY_TIMES || '20' }}
+          REPAIR: ${{ vars.REPLAY_REPAIR }}
           REPLAY_CLOSED_GROUP: ${{ inputs.replay_traces != '' && 'noinet' || '' }}
           REPLAY_PARAMS: ${{ inputs.replay_traces != '' && secrets.REPLAY_PARAMS || '' }}
           APP_SOURCE: ${{ inputs.source_repo || github.repository }}
           APP_REF: ${{ inputs.ref }}
           APP_COMMIT: ${{ needs.build-android.outputs.app_commit }}
+          GAMIBOT_REQUEST_ID: ${{ inputs.gamibot_request_id }}
+          GAMIBOT_LIVE_URL: ${{ inputs.gamibot_request_id != '' && inputs.live_enabled == '1' && github.run_attempt == '1' && vars.GAMIBOT_LIVE_URL || '' }}
+          GAMIBOT_LIVE_TOKEN: ${{ inputs.gamibot_request_id != '' && inputs.live_enabled == '1' && github.run_attempt == '1' && secrets.GAMIBOT_LIVE_TOKEN || '' }}
+          GAMIBOT_LIVE_RUN_ID: ${{ github.run_id }}
+          GAMIBOT_LIVE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GAMIBOT_ANDROID_PROFILE: ${{ steps.profile.outputs.profile }}
         with:
           api-level: ${{ matrix.api }}
           target: google_apis
@@ -375,12 +397,29 @@ jobs:
         run: git checkout -- scripts results_public.pem
       - name: Encrypt results
         if: always()
-        run: bash scripts/encrypt_results.sh "${{ matrix.persona }}"
+        env:
+          GAMIBOT_REQUEST_ID: ${{ inputs.gamibot_request_id }}
+          PERSONA: ${{ matrix.persona }}
+        run: |
+          if [ -n "$GAMIBOT_REQUEST_ID" ]; then
+            mkdir -p results
+            for file in gamibot-device.json agent-exit-code.txt; do
+              rm -f "results/$file"
+              if [ -f "$RUNNER_TEMP/$file" ]; then
+                cp "$RUNNER_TEMP/$file" "results/$file"
+              fi
+            done
+          fi
+          bash scripts/encrypt_results.sh "$PERSONA"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "results-${{ matrix.persona }}", path: results.enc/, retention-days: 14 }
+        with:
+          name: "${{ inputs.gamibot_request_id != '' && format('results-{0}-attempt-{1}', matrix.persona, github.run_attempt) || format('results-{0}', matrix.persona) }}"
+          path: results.enc/
+          retention-days: 14
 
   ios:
+    name: ios/${{ matrix.persona }}
     needs: [plan, build-ios]
     runs-on: macos-15
     timeout-minutes: 120
@@ -471,6 +510,11 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           BLOCK_HOSTS: ${{ inputs.block_hosts }}
           RECORD_VIDEO: ${{ inputs.record_video }}
+          GAMIBOT_REQUEST_ID: ${{ inputs.gamibot_request_id }}
+          GAMIBOT_LIVE_URL: ${{ inputs.gamibot_request_id != '' && inputs.live_enabled == '1' && github.run_attempt == '1' && vars.GAMIBOT_LIVE_URL || '' }}
+          GAMIBOT_LIVE_TOKEN: ${{ inputs.gamibot_request_id != '' && inputs.live_enabled == '1' && github.run_attempt == '1' && secrets.GAMIBOT_LIVE_TOKEN || '' }}
+          GAMIBOT_LIVE_RUN_ID: ${{ github.run_id }}
+          GAMIBOT_LIVE_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: bash scripts/ios/run_agent.sh
 
       # The agent can Write (and the app's build code can write) to the workspace, and this step
@@ -480,10 +524,26 @@ jobs:
         run: git checkout -- scripts results_public.pem
       - name: Encrypt results
         if: always()
-        run: bash scripts/encrypt_results.sh "${{ matrix.persona }}"
+        env:
+          GAMIBOT_REQUEST_ID: ${{ inputs.gamibot_request_id }}
+          PERSONA: ${{ matrix.persona }}
+        run: |
+          if [ -n "$GAMIBOT_REQUEST_ID" ]; then
+            mkdir -p results
+            for file in gamibot-device.json agent-exit-code.txt; do
+              rm -f "results/$file"
+              if [ -f "$RUNNER_TEMP/$file" ]; then
+                cp "$RUNNER_TEMP/$file" "results/$file"
+              fi
+            done
+          fi
+          bash scripts/encrypt_results.sh "$PERSONA"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "results-${{ matrix.persona }}", path: results.enc/, retention-days: 14 }
+        with:
+          name: "${{ inputs.gamibot_request_id != '' && format('results-{0}-attempt-{1}', matrix.persona, github.run_attempt) || format('results-{0}', matrix.persona) }}"
+          path: results.enc/
+          retention-days: 14
 
   web:
     needs: plan
